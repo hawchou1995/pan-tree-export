@@ -47,7 +47,7 @@
 百度网盘原有的 `initApi` / `wxlist`⇄`share/list` 双方案降级 / `yunData` 三路获取 / `tplconfig` 签名 /
 风控限速全部原样保留，只把「取列表」包了一层壳。
 
-改动集中在 15 个锚点（`tools/build.py` 里逐条列出，每条锚点必须命中恰好 1 次否则整体中止不落盘）。
+改动集中在 33 个补丁锚点（`tools/build.py` 里逐条列出，每条锚点必须命中恰好 1 次否则整体中止不落盘）。
 
 ---
 
@@ -56,7 +56,7 @@
 ```bash
 python tools/verify_preserved.py
 # 还原结果 == 底稿 : YES
-# 结论：百度网盘那段逻辑除 15 处补丁锚点外，与线上 v2.1.0 逐字节一致。
+# 结论：百度网盘那段逻辑除 33 处补丁锚点外，与线上 v2.1.0 逐字节一致。
 ```
 
 做法：把产物反向套用补丁表（new → old），要求还原结果与 `baseline/562519-v2.1.0-online.user.js`
@@ -67,7 +67,7 @@ python tools/verify_preserved.py
 ## 验证
 
 ```bash
-node test/pan-tree-export.test.js        # 97 项，测产物字节本身
+node test/pan-tree-export.test.js        # 122 项，测产物字节本身
 python tools/verify_preserved.py         # 百度逻辑逐字节保留
 python tools/e2e-providers.py            # 夸克 / 123 / 迅雷 真机（公开分享链接）
 python tools/e2e-baidu-regression.py     # 百度：v2.1 与新版同链接跑，目录树逐字节比
@@ -95,7 +95,7 @@ python tools/e2e-baidu-regression.py     # 百度：v2.1 与新版同链接跑�
 
 ---
 
-产物 sha256：`096f0e411cc584a1c3e81534cc173315fc56e81c113bbfa30a598cd0810f3abc`（51,102 B，纯 LF，无 BOM）。
+产物 sha256：`bd4b401e6efb67651bac36378c13441c5b1fc0d56392cd12b87c22d01c2e348a`（56,509 B，纯 LF，无 BOM）。
 
 ## 发布记录
 
@@ -116,6 +116,10 @@ sha256 = `096f0e411cc584a1c3e81534cc173315fc56e81c113bbfa30a598cd0810f3abc`，�
 
 ![导出面板](docs/evidence/panel-baidu.png)
 
+- **3.0.5**：修复百度分享页导出失败/空结果时面板被 `finally` 无条件移除、无法看到错误也无法重试的问题；
+  wxlist / share/list 的非零 `errno`、异常与中途页失败不再吞成空列表或部分结果，降级 share/list 可复用 wxlist 根响应的 `uk/shareid`，
+  错误面板保留并透出 `errno` 与 `show_msg`；`tplconfig` 的 `sign/timestamp` 仅缓存成功结果并按分享隔离，失败后重试会重新获取；
+  wxlist 翻页时保留首个根响应的 `uk/shareid` 不被后续缺字段页覆盖，同一分享内的元数据不跨分享复用。
 - **3.0.4**：面板样式隔离与统一。宿主页 CSS 泄漏导致迅雷的勾选框"可见但看不见"、字号被顶到 24px；
   改成作用域限定的 `!important` 规则后四平台计算样式完全一致（见上"面板样式与一致性"）。
   同时把体检判据收紧到 appearance / 尺寸区间 / 跨平台一致性。

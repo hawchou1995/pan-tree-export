@@ -1,5 +1,5 @@
 /**
- * pan-tree-export v3.0.4 自检 —— 测的是**产物字节**本身。
+ * pan-tree-export v3.0.5 自检 —— 测的是**产物字节**本身。
  *
  *   node test/pan-tree-export.test.js
  *
@@ -52,12 +52,12 @@ function mkStorage() {
     };
 }
 
-function makeSandbox() {
+function makeSandbox(start = START) {
     const box = {};
     box.console = { log() { }, warn() { }, error() { } };
     box.location = {
-        hostname: START.hostname, pathname: START.pathname, search: START.search,
-        origin: 'https://' + START.hostname, href: 'https://' + START.hostname + START.pathname
+        hostname: start.hostname, pathname: start.pathname, search: start.search,
+        origin: 'https://' + start.hostname, href: 'https://' + start.hostname + start.pathname + (start.search || '')
     };
     box.localStorage = mkStorage();
     box.sessionStorage = mkStorage();
@@ -107,13 +107,13 @@ function makeSandbox() {
     return box;
 }
 
-function loadProduct() {
+function loadProduct(start = START) {
     const src = fs.readFileSync(SRC, 'utf8');
     const tail = '})();';
     if (!src.trimEnd().endsWith(tail)) throw new Error('产物结尾不是 })(); —— 结构变了，测试拒绝继续');
     const hook = '\n    globalThis.__T = { ' + EXPORTS.join(', ') + ' };\n})();';
     const patched = src.trimEnd().slice(0, -tail.length) + hook;
-    const box = makeSandbox();
+    const box = makeSandbox(start);
     vm.createContext(box);
     vm.runInContext(patched, box, { filename: 'pan-tree-export.user.js' });
     if (!box.__T) throw new Error('导出钩子没生效');
@@ -138,6 +138,69 @@ function detectOf(hostname, pathname, search) {
 }
 function jsonResponse(obj, status = 200) {
     return { status, ok: status >= 200 && status < 300, json: async () => obj, text: async () => JSON.stringify(obj) };
+}
+
+function bboxRespond(bbox, handler) {
+    bbox.GM_xmlhttpRequest = (opts) => {
+        const res = handler(opts);
+        if (res && res.__networkError) {
+            opts.onerror({ message: res.__networkError });
+            return;
+        }
+        if (res && res.__status && res.__status !== 200) {
+            opts.onload({ status: res.__status, responseText: '' });
+            return;
+        }
+        opts.onload({ status: 200, responseText: JSON.stringify(res) });
+    };
+}
+
+function makeExportDom(bbox) {
+    const body = {
+        id: '',
+        children: [],
+        parentNode: null,
+        appendChild(el) { el.parentNode = body; body.children.push(el); },
+        removeChild(el) {
+            const i = body.children.indexOf(el);
+            if (i >= 0) body.children.splice(i, 1);
+            el.parentNode = null;
+        }
+    };
+    const find = (root, id) => {
+        if (root.id === id) return root;
+        for (const child of root.children || []) {
+            const hit = find(child, id);
+            if (hit) return hit;
+        }
+        return null;
+    };
+    const create = (tag) => ({
+        tagName: String(tag).toUpperCase(), id: '', style: {}, parentNode: null, children: [],
+        disabled: false, innerText: '', value: '', href: '', download: '', onclick: null,
+        appendChild(child) { child.parentNode = this; this.children.push(child); },
+        removeChild(child) { const i = this.children.indexOf(child); if (i >= 0) this.children.splice(i, 1); child.parentNode = null; },
+        addEventListener() { },
+        click() { bbox.__clickedDownload = this.download; bbox.__downloadCount = (bbox.__downloadCount || 0) + 1; }
+    });
+    bbox.document.body = body;
+    bbox.document.createElement = create;
+    bbox.document.getElementById = (id) => find(body, id);
+    const dialog = create('div');
+    dialog.id = 'baiduExportDialog';
+    body.appendChild(dialog);
+    const confirmBtn = create('button');
+    confirmBtn.id = 'confirmBtn';
+    confirmBtn.innerText = '导出';
+    dialog.appendChild(confirmBtn);
+    return { body, dialog, confirmBtn, find };
+}
+
+function loadBaidu(startPath = '/s/1gf562519', startSearch = '?pwd=abcd') {
+    const h = loadProduct({ hostname: 'pan.baidu.com', pathname: startPath, search: startSearch });
+    h.box.setTimeout = (fn) => { fn(); return 0; };
+    h.box.__downloadCount = 0;
+    return h;
 }
 
 async function main() {
@@ -404,7 +467,7 @@ console.log('\n[11] 产物纪律');
     const base = fs.readFileSync(BASELINE, 'utf8');
     ok('无 BOM', !raw.slice(0, 3).equals(Buffer.from([0xEF, 0xBB, 0xBF])));
     ok('纯 LF（无 CRLF）', !raw.includes(Buffer.from('\r\n')));
-    ok('@version 3.0.4', /^\/\/ @version\s+3\.0\.4$/m.test(text));
+    ok('@version 3.0.5', /^\/\/ @version\s+3\.0\.5$/m.test(text));
     ok('四个平台的 @match 都在',
         ['https://pan\\.baidu\\.com/s/\\*', 'https://pan\\.quark\\.cn/s/\\*', '\\*://\\*\\.123pan\\.com/\\*', '\\*://\\*\\.123pan\\.cn/\\*', 'https://pan\\.xunlei\\.com/s/\\*']
             .every((m) => new RegExp('// @match\\s+' + m).test(text)));
@@ -437,6 +500,191 @@ console.log('\n[12] 面板页脚：引流链接真在对话框里');
     ok('面板字号被钉死（防宿主页放大）', /#baiduExportDialog\s*\{[\s\S]*?font-size:\s*14px\s*!important/.test(html));
 }
 
+console.log('\n[13] 百度导出故障：根列表失败/空结果留在面板可重试，成功后能下载');
+{
+    const OPTS = { includeTree: true, includeIcons: true, includeSize: true, includeHeader: true, includeStats: true };
+
+    // 13.1 有效短链根列表 errno 非 0：错误必须透传到面板，面板不消失，可重试成功
+    {
+        const { T: BT, box: bbox } = loadBaidu();
+        const dom = makeExportDom(bbox);
+        let mode = 'fail';
+        const calls = [];
+        bboxRespond(bbox, (opts) => {
+            calls.push(opts.url);
+            if (mode === 'fail') return { errno: -130 };
+            const params = new URLSearchParams(opts.data || '');
+            if (params.get('root') === '1') {
+                return { errno: 0, data: { uk: '77', shareid: '88', list: [
+                    { isdir: 1, server_filename: '目录A', size: 0, path: '/目录A' },
+                    { isdir: 0, server_filename: '根文件.txt', size: 1024, path: '/根文件.txt' }
+                ] } };
+            }
+            if (params.get('dir') === '/目录A') {
+                return { errno: 0, data: { list: [
+                    { isdir: 0, server_filename: '子文件.mp4', size: 2048, path: '/目录A/子文件.mp4' }
+                ] } };
+            }
+            return { errno: 0, data: { list: [] } };
+        });
+        await BT.exportText(Infinity, dom.dialog, OPTS);
+        const tipFail = dom.find(dom.body, 'exportProgressTip');
+        ok('根列表失败：面板没有消失', dom.dialog.parentNode === dom.body);
+        ok('根列表失败：面板显示可读错误（含 errno）', !!tipFail && /errno=-130/.test(tipFail.innerText), tipFail && tipFail.innerText);
+        ok('根列表失败：按钮恢复可重试', dom.confirmBtn.disabled === false && dom.confirmBtn.innerText === '导出');
+        ok('根列表失败：没有下载文件', bbox.__downloadCount === 0, String(bbox.__downloadCount));
+        ok('根列表失败：缺页面数据时不盲目请求 share/list', !calls.some((u) => /\/share\/list/.test(u)), JSON.stringify(calls));
+
+        mode = 'valid';
+        bbox.__blob = '';
+        await BT.exportText(Infinity, dom.dialog, OPTS);
+        const lines = bbox.__blob.split('\n');
+        ok('重试成功：下载正确文件名', /^BaiduPan_Tree_\d+\.txt$/.test(String(bbox.__clickedDownload)), String(bbox.__clickedDownload));
+        ok('重试成功：目录树与聚合大小正确',
+            lines.includes('📂 目录A/ (2.00 KB)') && lines.includes('📝 根文件.txt (1.00 KB)') && lines.includes('    📽️ 子文件.mp4 (2.00 KB)'),
+            JSON.stringify(lines));
+        ok('重试成功：统计正确', lines[lines.length - 1] === '统计: 1 个文件夹, 2 个文件, 总大小 3.00 KB', lines[lines.length - 1]);
+        ok('重试成功：成功后关闭面板', dom.dialog.parentNode === null);
+    }
+
+    // 13.2 根列表返回空结果：面板保留提示，可重试
+    {
+        const { T: BT, box: bbox } = loadBaidu();
+        const dom = makeExportDom(bbox);
+        let mode = 'empty';
+        bboxRespond(bbox, (opts) => {
+            if (mode === 'empty') return { errno: 0, data: { list: [] } };
+            const params = new URLSearchParams(opts.data || '');
+            return { errno: 0, data: { list: params.get('root') === '1'
+                ? [{ isdir: 0, server_filename: 'only.txt', size: 12, path: '/only.txt' }]
+                : [] } };
+        });
+        await BT.exportText(Infinity, dom.dialog, OPTS);
+        const tipEmpty = dom.find(dom.body, 'exportProgressTip');
+        ok('根列表空结果：面板没有消失', dom.dialog.parentNode === dom.body);
+        ok('根列表空结果：面板提示未获取到文件', !!tipEmpty && /未获取到任何文件/.test(tipEmpty.innerText), tipEmpty && tipEmpty.innerText);
+        ok('根列表空结果：按钮恢复可重试', dom.confirmBtn.disabled === false && dom.confirmBtn.innerText === '导出');
+        ok('根列表空结果：没有下载空文件', bbox.__downloadCount === 0);
+        mode = 'valid';
+        bbox.__blob = '';
+        await BT.exportText(Infinity, dom.dialog, OPTS);
+        ok('空结果后重试：下载正确文本', bbox.__downloadCount === 1 && bbox.__blob.includes('📝 only.txt (12.00 B)'), bbox.__blob);
+    }
+
+    // 13.2b wxlist 成功但为空（带元数据），降级 share/list 失败时仍保留真实空目录提示
+    {
+        const { T: BT, box: bbox } = loadBaidu();
+        const dom = makeExportDom(bbox);
+        bboxRespond(bbox, (opts) => {
+            if (/\/share\/wxlist/.test(opts.url)) return { errno: 0, data: { uk: '12', shareid: '34', list: [] } };
+            if (/\/share\/tplconfig/.test(opts.url)) return { errno: 0, data: { sign: 's', timestamp: 1 } };
+            if (/\/share\/list/.test(opts.url)) return { errno: -7, show_msg: '分享页面需要验证' };
+            throw new Error('unexpected url ' + opts.url);
+        });
+        await BT.exportText(Infinity, dom.dialog, OPTS);
+        const tip = dom.find(dom.body, 'exportProgressTip');
+        ok('wxlist 成功空目录且降级失败：保留空目录提示',
+            dom.dialog.parentNode === dom.body && !!tip && /未获取到任何文件/.test(tip.innerText) && bbox.__downloadCount === 0,
+            tip && tip.innerText);
+    }
+
+    // 13.3 wxlist 失败后，有 yunData 时降级 share/list 成功
+    {
+        const { T: BT, box: bbox } = loadBaidu();
+        bbox.unsafeWindow.yunData = { share_uk: '11', uk: '99', shareid: '22', bdstoken: 'tok', sign: 'sg', timestamp: 123 };
+        const dom = makeExportDom(bbox);
+        const calls = [];
+        let listQuery = null;
+        bboxRespond(bbox, (opts) => {
+            calls.push(opts.url);
+            if (/\/share\/wxlist/.test(opts.url)) return { errno: -1 };
+            if (/\/share\/list/.test(opts.url)) {
+                if (!listQuery) listQuery = new URL(opts.url).searchParams;
+                return { errno: 0, list: [{ isdir: 0, server_filename: 'fallback.txt', size: 5, path: '/fallback.txt' }] };
+            }
+            throw new Error('unexpected url ' + opts.url);
+        });
+        await BT.exportText(Infinity, dom.dialog, OPTS);
+        ok('wxlist 失败后降级 share/list 成功下载', bbox.__downloadCount === 1 && bbox.__blob.includes('📝 fallback.txt (5.00 B)'), bbox.__blob);
+        ok('降级请求确实走了 share/list 且使用 share_uk/shareid',
+            calls.some((u) => /\/share\/list/.test(u)) && !!listQuery && listQuery.get('uk') === '11' && listQuery.get('shareid') === '22',
+            listQuery ? listQuery.toString() : JSON.stringify(calls));
+        ok('降级成功后关闭面板', dom.dialog.parentNode === null);
+    }
+
+    // 13.4 缺 yunData 时仍可用 wxlist 根响应里的 uk/shareid 降级 share/list
+    {
+        const { T: BT, box: bbox } = loadBaidu();
+        const dom = makeExportDom(bbox);
+        const calls = [];
+        let listQuery = null;
+        bboxRespond(bbox, (opts) => {
+            calls.push(opts.url);
+            if (/\/share\/wxlist/.test(opts.url)) return { errno: 0, data: { uk: '33', shareid: '44', list: [] } };
+            if (/\/share\/tplconfig/.test(opts.url)) return { errno: 0, data: { sign: 'sg2', timestamp: 456 } };
+            if (/\/share\/list/.test(opts.url)) {
+                if (!listQuery) listQuery = new URL(opts.url).searchParams;
+                return { errno: 0, list: [{ isdir: 0, server_filename: 'meta.txt', size: 7, path: '/meta.txt' }] };
+            }
+            throw new Error('unexpected url ' + opts.url);
+        });
+        await BT.exportText(Infinity, dom.dialog, OPTS);
+        ok('元数据降级：share/list 带上了 wxlist 根响应的 uk/shareid',
+            !!listQuery && listQuery.get('uk') === '33' && listQuery.get('shareid') === '44',
+            listQuery ? listQuery.toString() : 'no share/list call');
+        ok('无页面数据时仍可用 wxlist 元数据降级成功', bbox.__downloadCount === 1 && bbox.__blob.includes('📝 meta.txt (7.00 B)'), bbox.__blob);
+        ok('元数据降级：确实拿到 sign/timestamp', calls.some((u) => /\/share\/tplconfig/.test(u)), JSON.stringify(calls));
+    }
+
+    // 13.5 wxlist 中途页失败：不得返回不完整结果，面板保留错误且不下载
+    {
+        const { T: BT, box: bbox } = loadBaidu();
+        const dom = makeExportDom(bbox);
+        const bigList = Array.from({ length: 200 }, (_, i) => ({ isdir: 0, server_filename: 'f' + i + '.txt', size: 1, path: '/f' + i + '.txt' }));
+        bboxRespond(bbox, (opts) => {
+            if (!/\/share\/wxlist/.test(opts.url)) throw new Error('unexpected url ' + opts.url);
+            const page = Number(new URL(opts.url).searchParams.get('page'));
+            if (page === 1) return { errno: 0, data: { list: bigList } };
+            return { __networkError: 'socket closed' };
+        });
+        const baidu = BT.PROVIDERS.find((p) => p.id === 'baidu');
+        let midErr = null;
+        try { await baidu.list(null); } catch (e) { midErr = e; }
+        ok('wxlist 中途页异常必须抛错且标明不完整',
+            !!midErr && /第 2 页/.test(String(midErr.message)) && /不完整/.test(String(midErr.message)),
+            String(midErr && midErr.message));
+        await BT.exportText(Infinity, dom.dialog, OPTS);
+        const tipMid = dom.find(dom.body, 'exportProgressTip');
+        ok('wxlist 中途失败：不下载部分结果且面板保留错误',
+            bbox.__downloadCount === 0 && dom.dialog.parentNode === dom.body && !!tipMid && /不完整/.test(tipMid.innerText),
+            tipMid && tipMid.innerText);
+    }
+
+    // 13.6 share/list 首屏非零 errno 与中途页失败：必须抛错，不得吞成空/部分结果
+    {
+        const { T: BT, box: bbox } = loadBaidu('/disk/home', '');
+        bbox.unsafeWindow.yunData = { uk: '55', shareid: '66', bdstoken: 'tk', sign: 'sg', timestamp: 789 };
+        const baidu = BT.PROVIDERS.find((p) => p.id === 'baidu');
+        let mode = 'errno';
+        bboxRespond(bbox, (opts) => {
+            if (!/\/share\/list/.test(opts.url)) throw new Error('unexpected url ' + opts.url);
+            if (mode === 'errno') return { errno: 9019, show_msg: '分享页面需要验证，请稍后再试' };
+            const page = Number(new URL(opts.url).searchParams.get('page'));
+            if (page === 1) return { errno: 0, list: Array.from({ length: 200 }, (_, i) => ({ isdir: 0, server_filename: 's' + i, size: 1 })) };
+            return { errno: -1 };
+        });
+        let firstErr = null;
+        try { await baidu.list(null); } catch (e) { firstErr = e; }
+        ok('share/list 首屏非零 errno 必须抛错并带 show_msg', !!firstErr && /errno=9019/.test(String(firstErr.message)) && /分享页面需要验证/.test(String(firstErr.message)), String(firstErr && firstErr.message));
+        mode = 'mid';
+        let midErr = null;
+        try { await baidu.list(null); } catch (e) { midErr = e; }
+        ok('share/list 中途页失败必须抛错且标明不完整',
+            !!midErr && /errno=-1/.test(String(midErr.message)) && /不完整/.test(String(midErr.message)),
+            String(midErr && midErr.message));
+    }
+
+}
 }
 
 main().then(() => {

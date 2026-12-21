@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          网盘目录导出（多图标版+进度）
 // @namespace     https://greasyfork.org/zh-CN/users/1465036
-// @version       3.0.4
+// @version       3.0.5
 // @description   导出分享页完整树状目录，支持 百度网盘 / 夸克网盘 / 123云盘 / 迅雷云盘，适配文件夹📂、视频📽️、图片🖼️、文档📝、压缩包📦等图标，显示导出进度。百度网盘部分沿用 v2.1 原逻辑。
 // @author        intumu.com + AI Fix
 // @match         https://pan.baidu.com/s/*
@@ -241,12 +241,21 @@
     // ==================== API 请求逻辑 ====================
 
     let apiMode = null;          // 'wxlist' | 'sharelist'
+    let apiShareKey = null;      // 当前 apiMode 与缓存所属的分享短链
     let yunDataCache = null;
-    let signTimestampCache = null; // { sign, timestamp }
-    let wxlistMetadata = null;    // { uk, shareid, sekey/randsk } 从 wxlist 根目录响应中保存
+    let signTimestampCache = null; // { key, sign, timestamp } 按分享缓存，仅存成功结果
+    let wxlistMetadata = null;    // { shorturl, uk, shareid, seckey } 从 wxlist 根目录响应中保存
 
     async function initApi() {
-        if (apiMode) return; // 已初始化
+        const shareKey = getShortUrl();
+        if (apiMode && apiShareKey === shareKey) return; // 已初始化
+        if (apiMode) {
+            // 切换分享后丢弃上一分享的初始化状态与缓存，避免串用
+            apiMode = null;
+            signTimestampCache = null;
+            wxlistMetadata = null;
+        }
+        apiShareKey = shareKey;
 
         // 尝试获取 yunData（重试5次）
         for (let i = 0; i < 5; i++) {
@@ -264,11 +273,15 @@
 
         // 如果没有短链接但 yunData 可用，尝试 share/list
         if (yunDataCache) {
-            const uk = getDataProp(yunDataCache, 'uk', 'SHARE_UK');
+            const uk = getDataProp(yunDataCache, 'share_uk', 'uk', 'SHARE_UK');
             const shareid = getDataProp(yunDataCache, 'shareid', 'SHARE_ID');
             if (uk && shareid) {
-                // 尝试获取 sign/timestamp
-                signTimestampCache = await getSignAndTimestamp(shareid, uk);
+                // 尝试获取 sign/timestamp（失败不缓存，重试时可重新获取）
+                const signKey = `${getShortUrl()}|${uk}|${shareid}`;
+                const signData = await getSignAndTimestamp(shareid, uk);
+                signTimestampCache = (signData && signData.sign && signData.timestamp)
+                    ? { key: signKey, sign: signData.sign, timestamp: signData.timestamp }
+                    : null;
                 apiMode = 'sharelist';
                 console.log("[百度导出] 模式：share/list（yunData 已获取）");
                 return;
@@ -289,6 +302,7 @@
         const pageSize = 200; // 使用较小分页避免被风控
         let page = 1;
         let allItems = [];
+        let failure = null;
 
         const shorturl = getShortUrl();
         const pwd = getPwd();
@@ -324,6 +338,10 @@
                     if (data.errno === 5 || data.errno === -130) {
                         console.error(`[wxlist] 提取码或链接问题: errno=${data.errno}`);
                     }
+                    failure = `百度网盘 /share/wxlist 返回 errno=${data.errno}` +
+                        (data.show_msg ? `（${data.show_msg}）` : '') +
+                        (page > 1 ? `（第 ${page} 页，已取 ${allItems.length} 项，目录不完整）` : '') +
+                        '；请确认分享链接和提取码有效，并使用原始分享短链重新打开页面后重试';
                     break;
                 }
 
@@ -338,12 +356,15 @@
                     list = data.data;
                 }
 
-                // 保存根目录的 uk/shareid/seckey（后续可能需要）
+                // 保存根目录的 uk/shareid/seckey（后续可能需要；同分享保留首个根响应，后续页缺字段不覆盖）
                 if (isRoot && data.data) {
+                    const sameShare = !!(wxlistMetadata && wxlistMetadata.shorturl === shorturl);
+                    const prevMeta = sameShare ? wxlistMetadata : {};
                     wxlistMetadata = {
-                        uk: getDataProp(data.data, 'uk'),
-                        shareid: getDataProp(data.data, 'shareid'),
-                        seckey: getDataProp(data.data, 'seckey', 'randsk')
+                        shorturl,
+                        uk: prevMeta.uk || getDataProp(data.data, 'uk'),
+                        shareid: prevMeta.shareid || getDataProp(data.data, 'shareid'),
+                        seckey: prevMeta.seckey || getDataProp(data.data, 'seckey', 'randsk')
                     };
                     console.log(`[wxlist] 保存元数据: uk=${wxlistMetadata.uk}, shareid=${wxlistMetadata.shareid}`);
                 }
@@ -357,9 +378,14 @@
 
             } catch (error) {
                 console.error("[wxlist] 请求失败:", error);
+                failure = `百度网盘 /share/wxlist 请求失败` +
+                    (page > 1 ? `（第 ${page} 页，已取 ${allItems.length} 项，目录不完整）` : '') +
+                    `：${error && error.message ? error.message : error}` +
+                    '；请检查网络或稍后使用原始分享短链重试';
                 break;
             }
         }
+        if (failure) throw new Error(failure);
         return allItems;
     }
 
@@ -369,9 +395,14 @@
         const pageSize = 200;
         let page = 1;
         let allItems = [];
+        let failure = null;
 
-        const uk = getDataProp(yunDataCache, 'uk', 'SHARE_UK');
-        const shareid = getDataProp(yunDataCache, 'shareid', 'SHARE_ID');
+        const rootMeta = (wxlistMetadata && wxlistMetadata.shorturl === getShortUrl()) ? wxlistMetadata : null;
+        const uk = getDataProp(yunDataCache, 'share_uk', 'uk', 'SHARE_UK') || getDataProp(rootMeta, 'uk');
+        const shareid = getDataProp(yunDataCache, 'shareid', 'SHARE_ID') || getDataProp(rootMeta, 'shareid');
+        if (!uk || !shareid) {
+            throw new Error('百度网盘 /share/list 缺少分享元数据（uk/shareid），无法获取目录；请使用原始分享短链打开页面并确认提取码后重试');
+        }
         const bdstoken = getDataProp(yunDataCache, 'bdstoken', 'BDSTOKEN') || getCookie('BDSTOKEN') || '';
 
         // 如果 yunData 中没有 sign/timestamp，尝试从 tplconfig 获取
@@ -379,11 +410,15 @@
         let timestamp = getDataProp(yunDataCache, 'TIMESTAMP', 'timestamp');
 
         if (!sign || !timestamp) {
-            if (!signTimestampCache) {
-                signTimestampCache = await getSignAndTimestamp(shareid, uk);
+            const signKey = `${getShortUrl()}|${uk}|${shareid}`;
+            if (!signTimestampCache || signTimestampCache.key !== signKey) {
+                const signData = await getSignAndTimestamp(shareid, uk);
+                signTimestampCache = (signData && signData.sign && signData.timestamp)
+                    ? { key: signKey, sign: signData.sign, timestamp: signData.timestamp }
+                    : null;
             }
-            sign = signTimestampCache.sign || sign;
-            timestamp = signTimestampCache.timestamp || timestamp;
+            sign = (signTimestampCache && signTimestampCache.sign) || sign;
+            timestamp = (signTimestampCache && signTimestampCache.timestamp) || timestamp;
         }
 
         while (true) {
@@ -424,6 +459,10 @@
                         apiMode = 'wxlist';
                         return await getListByWxList(path, (path === '/' || path === ''));
                     }
+                    failure = `百度网盘 /share/list 返回 errno=${data.errno}` +
+                        (data.show_msg ? `（${data.show_msg}）` : '') +
+                        (page > 1 ? `（第 ${page} 页，已取 ${allItems.length} 项，目录不完整）` : '') +
+                        '；请确认分享链接和提取码有效，并使用原始分享短链重新打开页面后重试';
                     break;
                 }
 
@@ -437,9 +476,14 @@
 
             } catch (error) {
                 console.error("[share/list] 请求失败:", error);
+                failure = `百度网盘 /share/list 请求失败` +
+                    (page > 1 ? `（第 ${page} 页，已取 ${allItems.length} 项，目录不完整）` : '') +
+                    `：${error && error.message ? error.message : error}` +
+                    '；请检查网络或稍后使用原始分享短链重试';
                 break;
             }
         }
+        if (failure) throw new Error(failure);
         return allItems;
     }
 
@@ -756,16 +800,33 @@
 
         if (apiMode === 'wxlist') {
             const isRoot = (path === '/' || path === '' || !path);
-            const items = await getListByWxList(path || '/', isRoot);
-            // 如果 wxlist 也返回空，尝试降级到 share/list
-            if (items.length === 0 && yunDataCache && apiMode === 'wxlist') {
-                console.warn("[百度导出] wxlist 返回空，尝试降级到 share/list...");
-                const shareItems = await getListByShareList(path);
-                if (shareItems.length > 0) {
-                    apiMode = 'sharelist';
-                    return shareItems;
+            let wxError = null;
+            let items = [];
+            try {
+                items = await getListByWxList(path || '/', isRoot);
+            } catch (e) {
+                wxError = e;
+                console.warn("[百度导出] wxlist 失败:", e && e.message ? e.message : e);
+            }
+            // 如果 wxlist 失败或返回空，尝试降级到 share/list
+            const hasShareMeta = !!(wxlistMetadata && wxlistMetadata.shorturl === getShortUrl() && wxlistMetadata.uk && wxlistMetadata.shareid);
+            if ((wxError || items.length === 0) && (yunDataCache || hasShareMeta) && apiMode === 'wxlist') {
+                console.warn("[百度导出] wxlist 失败或返回空，尝试降级到 share/list...");
+                try {
+                    const shareItems = await getListByShareList(path);
+                    if (shareItems.length > 0) {
+                        apiMode = 'sharelist';
+                        return shareItems;
+                    }
+                    if (!wxError) return shareItems;
+                } catch (shareError) {
+                    if (wxError) {
+                        throw new Error((wxError.message || wxError) + '；降级 /share/list 也失败：' + (shareError.message || shareError));
+                    }
+                    console.warn("[百度导出] 降级 share/list 失败，沿用 wxlist 结果:", shareError && shareError.message ? shareError.message : shareError);
                 }
             }
+            if (wxError) throw wxError;
             return items;
         }
 
@@ -773,8 +834,7 @@
             return await getListByShareList(path);
         }
 
-        console.error("[百度导出] API 未初始化");
-        return [];
+        throw new Error("无法导出：未识别到分享短链或页面分享数据（uk/shareid）。请使用原始分享短链打开页面，确认提取码并等待页面加载完成后重试。");
     }
 
     // ==================== 文件项字段兼容提取 ====================
@@ -888,6 +948,8 @@
             includeStats: false
         }, options);
 
+        let succeeded = false;
+
         try {
             const confirmBtn = document.getElementById('confirmBtn');
             if (confirmBtn) {
@@ -899,17 +961,19 @@
             if (!pTip) {
                 pTip = document.createElement('p');
                 pTip.id = 'exportProgressTip';
-                pTip.style.cssText = "font-size:12px; color:#1677ff; margin-top:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;";
+                pTip.style.cssText = "font-size:12px; color:#1677ff; margin-top:10px; white-space:normal; word-break:break-word; line-height:1.5;";
                 dialogElement.appendChild(pTip);
             }
 
             // 第一步：预扫描统计总节点数
+            pTip.style.color = '#1677ff';
             pTip.innerText = "正在统计文件总数...";
             const totalNodes = await countTotalNodes(null, 1, maxDepth);
             console.log("[百度导出] 总节点数:", totalNodes);
 
             if (totalNodes === 0) {
-                pTip.innerText = "未获取到任何文件。可能原因：1)未输入提取码 2)链接已失效 3)页面未完全加载。请按F12查看控制台日志。";
+                pTip.style.color = '#d93025';
+                pTip.innerText = "未获取到任何文件。可能原因：1)未输入提取码 2)链接已失效 3)页面未完全加载。请处理后重新点击“导出”重试，或按F12查看控制台日志。";
                 if (confirmBtn) {
                     confirmBtn.disabled = false;
                     confirmBtn.innerText = "导出";
@@ -992,12 +1056,24 @@
             a.click();
             document.body.removeChild(a);
             URL.revokeObjectURL(url);
+            succeeded = true;
 
         } catch (error) {
             console.error("[百度导出] 导出失败:", error);
-            alert('导出失败，请按F12查看控制台日志获取详细错误信息。');
+            const msg = (error && error.message) ? error.message : String(error);
+            const failTip = document.getElementById('exportProgressTip');
+            if (failTip) {
+                failTip.style.color = '#d93025';
+                failTip.innerText = `导出失败：${msg}。可修正后重新点击“导出”重试。`;
+            }
+            const failBtn = document.getElementById('confirmBtn');
+            if (failBtn) {
+                failBtn.disabled = false;
+                failBtn.innerText = "导出";
+            }
+            alert(`导出失败：${msg}\n请按F12查看控制台日志获取详细错误信息。`);
         } finally {
-            if (dialogElement && dialogElement.parentNode) {
+            if (succeeded && dialogElement && dialogElement.parentNode) {
                 dialogElement.parentNode.removeChild(dialogElement);
             }
         }
