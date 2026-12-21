@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name          网盘目录导出（多图标版+进度）
 // @namespace     https://greasyfork.org/zh-CN/users/1465036
-// @version       3.0.5
+// @version       3.0.6
 // @description   导出分享页完整树状目录，支持 百度网盘 / 夸克网盘 / 123云盘 / 迅雷云盘，适配文件夹📂、视频📽️、图片🖼️、文档📝、压缩包📦等图标，显示导出进度。百度网盘部分沿用 v2.1 原逻辑。
 // @author        intumu.com + AI Fix
 // @match         https://pan.baidu.com/s/*
@@ -240,9 +240,12 @@
 
     // ==================== API 请求逻辑 ====================
 
-    let apiMode = null;          // 'wxlist' | 'sharelist'
+    let apiMode = null;          // 'wxlist' | 'sharelist' | 'pagelist'
     let apiShareKey = null;      // 当前 apiMode 与缓存所属的分享短链
     let yunDataCache = null;
+    let shareListShortUrl = '';  // 'pagelist' 当前分享已核实/兼容的 shorturl
+    let pageToLegacyFallbackUsed = false; // 页面接口根请求明确不支持 → 旧协议回退（每分享一次）
+    let legacyToPageCompatUsed = false;   // 旧链根 wxlist errno=2 → 23 位格式兼容（每分享一次）
     let signTimestampCache = null; // { key, sign, timestamp } 按分享缓存，仅存成功结果
     let wxlistMetadata = null;    // { shorturl, uk, shareid, seckey } 从 wxlist 根目录响应中保存
 
@@ -256,6 +259,19 @@
             wxlistMetadata = null;
         }
         apiShareKey = shareKey;
+        shareListShortUrl = '';
+        pageToLegacyFallbackUsed = false;
+        legacyToPageCompatUsed = false;
+
+        // 仅在 pan.baidu.com/s/ 且当前页面同源 /share/list 资源记录与本分享严格匹配时主动选页面接口；
+        // 无资源证据先走旧链，不在选择阶段强行切 23 位段。
+        const pageShortUrl = resolvePageShareListShortUrl(shareKey);
+        if (pageShortUrl) {
+            shareListShortUrl = pageShortUrl;
+            apiMode = 'pagelist';
+            console.log("[百度导出] 模式：同源 GET /share/list（页面资源记录匹配当前分享）");
+            return;
+        }
 
         // 尝试获取 yunData（重试5次）
         for (let i = 0; i < 5; i++) {
@@ -291,6 +307,193 @@
         console.error("[百度导出] 初始化失败：短链接和 yunData 均不可用");
     }
 
+    // ==================== 新页面协议：同源 GET /share/list ====================
+    // 实测：新 /s/<23位> 分享页里，页面自身用同源 GET /share/list 取目录，
+    // shorturl 是 /s/ 段去首位后的 22 位（首位不一定是 '1'）；根目录 root=1 不带 dir，
+    // 子目录 root=0&dir=<接口原始 path>（单次编码），不再依赖 uk/shareid/sign。
+    function isPanSharePage() {
+        return location.hostname === 'pan.baidu.com' && /^\/s\/[^/]+/.test(location.pathname);
+    }
+
+    // 仅当当前页面同源 /share/list 资源记录中的 shorturl 与本分享严格匹配
+    // （/s/ 段 = 一位前缀 + shorturl）时才主动选页面接口；旧式 1+22 若记录给完整段不匹配，保留旧链。
+    function resolvePageShareListShortUrl(shareSeg) {
+        if (!shareSeg || !isPanSharePage()) return '';
+        try {
+            if (typeof performance !== 'undefined' && performance && typeof performance.getEntriesByType === 'function') {
+                const entries = performance.getEntriesByType('resource') || [];
+                for (let i = entries.length - 1; i >= 0; i--) {
+                    const entry = entries[i] || {};
+                    const name = entry.name ? String(entry.name) : '';
+                    if (!name) continue;
+                    let u = null;
+                    try { u = new URL(name, location.href); } catch (e) { continue; }
+                    if (u.origin !== location.origin || u.pathname !== '/share/list') continue;
+                    if (typeof entry.responseStatus === 'number' && entry.responseStatus !== 0 && entry.responseStatus !== 200) continue;
+                    const s = u.searchParams.get('shorturl') || '';
+                    if (!/^[A-Za-z0-9_-]+$/.test(s)) continue;
+                    if (shareSeg.length === s.length + 1 && shareSeg.slice(1) === s) return s;
+                }
+            }
+        } catch (e) { }
+        return '';
+    }
+
+    // 已实测证实的 23 位 /s/ 段格式（去首位，不是只去 '1'）；只在旧链根 errno=2 后受限兼容一次
+    function confirmed23ShortUrl(shareSeg) {
+        if (!shareSeg || !isPanSharePage()) return '';
+        if (!/^[A-Za-z0-9_-]{23}$/.test(shareSeg)) return '';
+        return shareSeg.slice(1);
+    }
+
+    // 同源 GET /share/list：连接与 res.json() 共用一个 30 秒超时，超时 abort 并清理定时器
+    async function fetchPageShareListJson(url) {
+        const timeoutMs = 30000;
+        let timer = null;
+        let controller = null;
+        if (typeof AbortController !== 'undefined') {
+            try { controller = new AbortController(); } catch (e) { controller = null; }
+        }
+        const timeoutPromise = new Promise((resolve, reject) => {
+            timer = setTimeout(() => {
+                if (controller) { try { controller.abort(); } catch (e) { } }
+                const err = new Error('请求超时（30 秒）');
+                err.code = 'TIMEOUT';
+                reject(err);
+            }, timeoutMs);
+        });
+        try {
+            const work = (async () => {
+                const init = {
+                    method: 'GET',
+                    credentials: 'same-origin',
+                    headers: { 'Accept': 'application/json, text/plain, */*' }
+                };
+                if (controller) init.signal = controller.signal;
+                const res = await fetch(url, init);
+                if (!res || (typeof res.ok === 'boolean' && !res.ok) || (res.status && res.status !== 200)) {
+                    throw new Error('HTTP ' + (res && res.status ? res.status : '响应异常'));
+                }
+                try {
+                    return await res.json();
+                } catch (parseError) {
+                    throw new Error('JSON Parse Error: ' + (parseError && parseError.message ? parseError.message : parseError));
+                }
+            })();
+            work.catch(() => { }); // 超时后底层可能迟到 reject，避免未处理拒绝
+            return await Promise.race([work, timeoutPromise]);
+        } finally {
+            if (timer !== null) clearTimeout(timer);
+        }
+    }
+
+    async function getListByPageShareList(path, isRoot, shorturl) {
+        const pageSize = 100;
+        let page = 1;
+        const allItems = [];
+        let failure = null;
+        let failureCode = null;
+        let failureErrno = null;
+        let failurePage = 0;
+        const seenFullPages = new Set();
+
+        while (true) {
+            const params = {
+                web: '1', app_id: '250528', desc: '1', showempty: '0',
+                page, num: pageSize, order: 'time',
+                shorturl, root: isRoot ? '1' : '0',
+                view_mode: '1', channel: 'chunlei', clienttype: '0'
+            };
+            if (!isRoot) {
+                if (!path || path === '/') {
+                    failure = '百度网盘 /share/list 缺少子目录路径，无法获取目录';
+                    failureCode = 'INVALID';
+                    failurePage = page;
+                    break;
+                }
+                params.dir = path;
+            }
+            // 参数逐个 encodeURIComponent 单次编码（空格 %20、& # % ? + 均不双重编码）
+            const query = Object.entries(params)
+                .filter(([, v]) => v !== undefined && v !== null && v !== '')
+                .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+                .join('&');
+            const url = `${location.origin}/share/list?${query}`;
+
+            try {
+                const data = await fetchPageShareListJson(url);
+
+                console.log(`[share/list] page=${page}, root=${isRoot ? 1 : 0}, errno=${data && data.errno}`);
+
+                if (!data || typeof data !== 'object' || Array.isArray(data) || typeof data.errno !== 'number') {
+                    failure = '百度网盘 /share/list 响应不是有效对象' +
+                        (page > 1 ? `（第 ${page} 页，已取 ${allItems.length} 项，目录不完整）` : '') +
+                        '；请确认页面已正常加载后重试';
+                    failureCode = 'INVALID';
+                    failurePage = page;
+                    break;
+                }
+                if (data.errno !== 0) {
+                    console.error(`[share/list] errno=${data.errno}, page=${page}`);
+                    failure = `百度网盘 /share/list 返回 errno=${data.errno}` +
+                        (data.show_msg ? `（${data.show_msg}）` : '') +
+                        (page > 1 ? `（第 ${page} 页，已取 ${allItems.length} 项，目录不完整）` : '') +
+                        '；请确认分享链接和提取码有效，并使用原始分享短链重新打开页面后重试';
+                    failureErrno = data.errno;
+                    failurePage = page;
+                    // 首个根请求明确不支持（实测 2=参数不匹配 / 140=shorturl 被拒）才允许回退一次旧协议
+                    failureCode = (isRoot && page === 1 && (data.errno === 2 || data.errno === 140))
+                        ? 'ROOT_UNSUPPORTED' : 'API';
+                    break;
+                }
+                if (!Array.isArray(data.list)) {
+                    failure = '百度网盘 /share/list 响应缺少有效列表' +
+                        (page > 1 ? `（第 ${page} 页，已取 ${allItems.length} 项，目录不完整）` : '') +
+                        '；请稍后使用原始分享短链重试';
+                    failureCode = 'INVALID';
+                    failurePage = page;
+                    break;
+                }
+
+                const list = data.list;
+                // 满页才做重复签名检测：正常大目录按 list.length < pageSize 或空页终止，
+                // 空页不是重复；持续回同一满页/满页循环才报错。不设任意分页上限。
+                if (list.length > 0 && list.length === pageSize) {
+                    const pageSig = JSON.stringify(list);
+                    if (seenFullPages.has(pageSig)) {
+                        failure = `百度网盘 /share/list 返回重复的满页（第 ${page} 页），目录不完整；请稍后重试`;
+                        failureCode = 'REPEAT';
+                        failurePage = page;
+                        break;
+                    }
+                    seenFullPages.add(pageSig);
+                }
+                allItems.push(...list);
+                console.log(`[share/list] page=${page}, fetched=${list.length}`);
+                if (list.length < pageSize) break;
+                page++;
+                await delay(500);
+            } catch (error) {
+                console.error(`[share/list] 请求失败 page=${page}`);
+                failure = `百度网盘 /share/list 请求失败` +
+                    (page > 1 ? `（第 ${page} 页，已取 ${allItems.length} 项，目录不完整）` : '') +
+                    `：${error && error.message ? error.message : error}` +
+                    '；请检查网络或稍后使用原始分享短链重试';
+                failureCode = (error && error.code === 'TIMEOUT') ? 'TIMEOUT' : 'REQUEST';
+                failurePage = page;
+                break;
+            }
+        }
+        if (failure) {
+            const err = new Error(failure);
+            err.code = failureCode;
+            err.errno = failureErrno;
+            err.page = failurePage;
+            throw err;
+        }
+        return allItems;
+    }
+
     // ==================== 方案A：/share/wxlist（POST）— 最可靠 ====================
 
     const WECHAT_UA = 'Mozilla/5.0 (Linux; Android 7.1.1; MI 6 Build/NMF26X; wv) ' +
@@ -303,6 +506,8 @@
         let page = 1;
         let allItems = [];
         let failure = null;
+        let failureErrno = null;
+        let failurePage = 0;
 
         const shorturl = getShortUrl();
         const pwd = getPwd();
@@ -342,6 +547,8 @@
                         (data.show_msg ? `（${data.show_msg}）` : '') +
                         (page > 1 ? `（第 ${page} 页，已取 ${allItems.length} 项，目录不完整）` : '') +
                         '；请确认分享链接和提取码有效，并使用原始分享短链重新打开页面后重试';
+                    failureErrno = data.errno;
+                    failurePage = page;
                     break;
                 }
 
@@ -385,7 +592,12 @@
                 break;
             }
         }
-        if (failure) throw new Error(failure);
+        if (failure) {
+            const err = new Error(failure);
+            err.errno = failureErrno;
+            err.page = failurePage;
+            throw err;
+        }
         return allItems;
     }
 
@@ -798,16 +1010,61 @@
     async function baiduList(path = '/') {
         await initApi();
 
+        const isRoot = (path === '/' || path === '' || !path);
+        const shareKey = getShortUrl();
+
+        // 新页面协议（pagelist）：资源严格匹配时主动选中；根首屏明确不支持时只回退旧协议一次。
+        // 子目录/翻页中途失败直接抛错，不当作根不支持、不导出残缺结果。
+        if (apiMode === 'pagelist') {
+            if (!shareListShortUrl || apiShareKey !== shareKey) {
+                throw new Error('百度网盘 /share/list 缺少已核实的分享短链，无法获取目录；请使用原始分享短链重新打开页面后重试');
+            }
+            try {
+                return await getListByPageShareList(path || '/', isRoot, shareListShortUrl);
+            } catch (e) {
+                if (isRoot && e && e.code === 'ROOT_UNSUPPORTED' && !pageToLegacyFallbackUsed) {
+                    pageToLegacyFallbackUsed = true;
+                    apiMode = 'wxlist';
+                    console.warn("[百度导出] 页面接口根请求明确不支持，回退旧协议一次");
+                } else {
+                    throw e;
+                }
+            }
+        }
+
         if (apiMode === 'wxlist') {
-            const isRoot = (path === '/' || path === '' || !path);
             let wxError = null;
             let items = [];
             try {
                 items = await getListByWxList(path || '/', isRoot);
             } catch (e) {
                 wxError = e;
-                console.warn("[百度导出] wxlist 失败:", e && e.message ? e.message : e);
+                console.warn("[百度导出] wxlist 失败");
             }
+
+            // 无资源证据/资源过期：仅当旧 wxlist 根首屏 errno=2 时，对已证实 23 位 /s/ 段做一次受限兼容；
+            // 只用当前分享段推导 shorturl，不采信无关资源；与页面→旧协议回退互斥，避免循环。
+            if (isRoot && wxError && wxError.errno === 2 && wxError.page === 1 &&
+                !legacyToPageCompatUsed && !pageToLegacyFallbackUsed) {
+                const compatShortUrl = confirmed23ShortUrl(shareKey);
+                if (compatShortUrl) {
+                    legacyToPageCompatUsed = true;
+                    console.warn("[百度导出] wxlist 根 errno=2，按已证实 23 位格式兼容页面接口一次");
+                    try {
+                        const compatItems = await getListByPageShareList(path || '/', true, compatShortUrl);
+                        apiMode = 'pagelist';
+                        shareListShortUrl = compatShortUrl;
+                        return compatItems;
+                    } catch (compatError) {
+                        // 兼容尝试的根首屏明确不支持才继续原旧协议降级；中途/超时/其它错误直接抛错
+                        if (!(compatError && compatError.code === 'ROOT_UNSUPPORTED')) {
+                            throw compatError;
+                        }
+                        console.warn("[百度导出] 页面接口兼容尝试明确不支持，继续旧协议降级");
+                    }
+                }
+            }
+
             // 如果 wxlist 失败或返回空，尝试降级到 share/list
             const hasShareMeta = !!(wxlistMetadata && wxlistMetadata.shorturl === getShortUrl() && wxlistMetadata.uk && wxlistMetadata.shareid);
             if ((wxError || items.length === 0) && (yunDataCache || hasShareMeta) && apiMode === 'wxlist') {
@@ -823,7 +1080,7 @@
                     if (wxError) {
                         throw new Error((wxError.message || wxError) + '；降级 /share/list 也失败：' + (shareError.message || shareError));
                     }
-                    console.warn("[百度导出] 降级 share/list 失败，沿用 wxlist 结果:", shareError && shareError.message ? shareError.message : shareError);
+                    console.warn("[百度导出] 降级 share/list 失败，沿用 wxlist 结果");
                 }
             }
             if (wxError) throw wxError;

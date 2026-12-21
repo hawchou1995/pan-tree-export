@@ -4,7 +4,7 @@
 
 | 平台 | 分享页 | 目录接口（实测） |
 |---|---|---|
-| 百度网盘 | `pan.baidu.com/s/*`、`yun.baidu.com/s/*` | `/share/wxlist`（POST，首选）→ 失败降级 `/share/list` |
+| 百度网盘 | `pan.baidu.com/s/*`、`yun.baidu.com/s/*` | `pan.baidu.com/s/` 当前页同源 `/share/list` 资源记录严格匹配本分享时：同源 GET `/share/list`（`root=1` / `root=0&dir=`，根首屏明确不支持回退旧协议一次）；其余保持 `/share/wxlist`（POST，首选）→ 失败降级 `/share/list`（GM）；旧链根 `errno=2` 时才按已证实 23 位段格式受限兼容一次 |
 | 夸克网盘 | `pan.quark.cn/s/*` | `drive-pc.quark.cn/1/clouddrive/share/sharepage/detail` |
 | 123 云盘 | `*.123pan.com/s/*`、`*.123pan.cn/123pan/*` 等镜像域 | `/api/share/get` |
 | 迅雷云盘 | `pan.xunlei.com/s/*` | `api-pan.xunlei.com/drive/v1/share`（根）＋ `/share/detail`（子目录） |
@@ -45,9 +45,13 @@
 
 目录树构建、进度统计、文本渲染、UI 全部四家共用，**不按平台复制**。
 百度网盘原有的 `initApi` / `wxlist`⇄`share/list` 双方案降级 / `yunData` 三路获取 / `tplconfig` 签名 /
-风控限速全部原样保留，只把「取列表」包了一层壳。
+风控限速全部原样保留，只把「取列表」包了一层壳。3.0.6 在 `pan.baidu.com/s/` 上增加 `pagelist` 同源 GET `/share/list`
+分支：仅当当前页面同源 `/share/list` 资源记录中的 `shorturl` 与本分享严格匹配（`/s/` 段 = 一位前缀 + shorturl）时主动选中；
+无资源证据先走旧链（自然分享缺资源、旧式 `1+22` 段仅旧接口可用等仍走旧路径）。旧链根 `wxlist` `errno=2` 时，才对
+已证实 23 位 `/s/` 段按当前分享段去首位做一次受限兼容（不采信无关分享资源）；资源匹配页根首屏明确不支持
+（`errno=2`/`140`）时只回退旧协议一次；子目录/翻页中途失败不回退、不导出残缺结果。
 
-改动集中在 33 个补丁锚点（`tools/build.py` 里逐条列出，每条锚点必须命中恰好 1 次否则整体中止不落盘）。
+改动集中在 37 个补丁锚点（`tools/build.py` 里逐条列出，每条锚点必须命中恰好 1 次否则整体中止不落盘）。
 
 ---
 
@@ -56,7 +60,7 @@
 ```bash
 python tools/verify_preserved.py
 # 还原结果 == 底稿 : YES
-# 结论：百度网盘那段逻辑除 33 处补丁锚点外，与线上 v2.1.0 逐字节一致。
+# 结论：百度网盘那段逻辑除 37 处补丁锚点外，与线上 v2.1.0 逐字节一致。
 ```
 
 做法：把产物反向套用补丁表（new → old），要求还原结果与 `baseline/562519-v2.1.0-online.user.js`
@@ -68,6 +72,7 @@ python tools/verify_preserved.py
 
 ```bash
 node test/pan-tree-export.test.js        # 122 项，测产物字节本身
+node test/baidu-share-list-protocol.test.js  # 107 项，百度新分享页协议回归（独立文件，走真实产物）
 python tools/verify_preserved.py         # 百度逻辑逐字节保留
 python tools/e2e-providers.py            # 夸克 / 123 / 迅雷 真机（公开分享链接）
 python tools/e2e-baidu-regression.py     # 百度：v2.1 与新版同链接跑，目录树逐字节比
@@ -95,7 +100,7 @@ python tools/e2e-baidu-regression.py     # 百度：v2.1 与新版同链接跑�
 
 ---
 
-产物 sha256：`bd4b401e6efb67651bac36378c13441c5b1fc0d56392cd12b87c22d01c2e348a`（56,509 B，纯 LF，无 BOM）。
+产物 sha256：`d9361dd1a9f655973eb9e06fd23603cbcf8679ab193af54d20dda1c8a655b29b`（69,889 B，纯 LF，无 BOM）。
 
 ## 发布记录
 
@@ -114,6 +119,7 @@ sha256 = `096f0e411cc584a1c3e81534cc173315fc56e81c113bbfa30a598cd0810f3abc`，�
 > （Greasy Fork 拒绝重复版本号，只会白折腾）。加 `?cb=<ts>` + `Cache-Control: no-cache` 轮询到读数稳定，
 > 再按上面的剥离法比对。
 
+- **3.0.6**：修复百度新 `/s/<23位>` 分享页（含 `#list/path=%2F`）导出失败。页面自身用同源 GET `/share/list`：`shorturl` 为 `/s/` 段去首位后的 22 位（首位不一定是 `1`），根目录 `root=1` 不带 `dir`，子目录 `root=0&dir=<接口原始 path 单次编码>`；旧 `/share/wxlist` 与缺 `shorturl/root` 的旧 `/share/list` 实测返回 `errno=2`。判定与回退：仅当当前页面同源 `/share/list` 资源记录中的 `shorturl` 与本分享严格匹配时主动走同源 `fetch`（`credentials: 'same-origin'`，不依赖 `uk/shareid/sign`，不手取凭据）；无资源证据先走旧链，旧式 `1+22` 且资源给完整段、自然分享缺资源等仍走旧路径；旧链根首屏 `errno=2` 时仅对已证实 23 位 `/s/` 段做一次受限兼容（只用当前分享段，不借无关分享资源）；资源匹配页根首屏明确不支持（`errno=2`/`140`）时只回退旧协议一次，子目录/翻页中途失败不当作根不支持、不导出残缺结果；两条退路互斥避免循环。同源 `fetch` 连接与 `res.json()` 共用一个 30 秒超时，超时 abort 并清理定时器，面板保留可重试；响应按 `errno` + `list` 数组校验；分页按 `list.length < num` 或空页终止（不依赖 `cur_total`），空页不误判重复，持续回同一满页/满页循环按满页签名检测报错，不设任意分页上限；新路径日志只保留页码/根标记/`errno`/条数等状态摘要，不输出目录路径与原始错误内容。`wxlist`/`tplconfig` 原语义、旧页面/旧分享与非百度平台保持不变。新增独立回归 `test/baidu-share-list-protocol.test.js`（107 项），原有 122 项回归保留。
 ![导出面板](docs/evidence/panel-baidu.png)
 
 - **3.0.5**：修复百度分享页导出失败/空结果时面板被 `finally` 无条件移除、无法看到错误也无法重试的问题；
